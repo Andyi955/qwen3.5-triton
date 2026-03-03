@@ -66,6 +66,7 @@ from forge.kernels.triton_deltanet_fused import fused_postproj_recurrent
 from forge.kernels.triton_causal_conv1d import causal_conv1d_update
 from forge.kernels.triton_silu_mlp import fused_silu_mul, fused_sigmoid_mul
 from forge.kernels.triton_fused_qknorm_rope import fused_qknorm_rope
+from forge.kernels.triton_int4_gemv import int4_linear_forward
 from forge.llm.cache import HybridCache
 
 
@@ -142,6 +143,7 @@ def load_model(
 def patch_model(
     model: nn.Module,
     cache: HybridCache,
+    group_size: int = 128,
 ) -> nn.Module:
     """Patch all 64 layers with fused Triton kernels (v2: aggressive fusion)."""
     config = model.config
@@ -168,6 +170,7 @@ def patch_model(
                 eps=eps,
                 intermediate_size=intermediate_size,
                 next_layer_norm_w=next_norm_w,
+                group_size=group_size,
             )
         else:
             fwd = _create_fused_attention_forward(
@@ -176,6 +179,7 @@ def patch_model(
                 eps=eps,
                 intermediate_size=intermediate_size,
                 next_layer_norm_w=next_norm_w,
+                group_size=group_size,
             )
 
         layer.forward = fwd
@@ -199,6 +203,7 @@ def _create_fused_deltanet_forward(
     eps: float,
     intermediate_size: int,
     next_layer_norm_w=None,
+    group_size: int = 128,
 ):
     """Create fused forward for a Qwen3_5GatedDeltaNet layer.
 
@@ -216,18 +221,50 @@ def _create_fused_deltanet_forward(
 
     # ===== PRE-CONCATENATE DELTANET PROJECTION WEIGHTS + DEDUP =====
     # Instead of 4 separate F.linear calls, do 1 with concatenated weights
-    # w_qkv[10240,5120] + w_a[48,5120] + w_b[48,5120] + w_z[6144,5120] = [16480,5120]
-    w_delta_proj = torch.cat([
-        attn.in_proj_qkv.weight,   # [10240, 5120]
-        attn.in_proj_a.weight,     # [48, 5120]
-        attn.in_proj_b.weight,     # [48, 5120]
-        attn.in_proj_z.weight,     # [6144, 5120]
-    ], dim=0).contiguous()  # [16480, 5120]
-    # Replace original params with views into concatenated (shares storage, frees originals)
-    attn.in_proj_qkv.weight.data = w_delta_proj[:DELTA_SPLIT_QKV]
-    attn.in_proj_a.weight.data = w_delta_proj[DELTA_SPLIT_QKV:DELTA_SPLIT_A]
-    attn.in_proj_b.weight.data = w_delta_proj[DELTA_SPLIT_A:DELTA_SPLIT_B]
-    attn.in_proj_z.weight.data = w_delta_proj[DELTA_SPLIT_B:]
+    is_quantized = hasattr(attn.in_proj_qkv, 'qweight')
+
+    if is_quantized:
+        # For AutoGPTQ, concat qweight, scales, qzeros along dim=0 (out_features dim)
+        # Note: AutoGPTQ usually has qweight.shape = [in_features // packed_ratio, out_features]
+        # BUT many triton kernels expect [out_features, in_features] or transpose it.
+        # Let's assume standard qweight [in_features // 8, out_features], scales [in_features // group_size, out_features]
+        # and we need to concat across out_features (dim=1)
+        w_delta_proj_qweight = torch.cat([
+            attn.in_proj_qkv.qweight,   # [K//8, N1]
+            attn.in_proj_a.qweight,     # [K//8, N2]
+            attn.in_proj_b.qweight,     # [K//8, N3]
+            attn.in_proj_z.qweight,     # [K//8, N4]
+        ], dim=1).contiguous()
+        
+        w_delta_proj_scales = torch.cat([
+            attn.in_proj_qkv.scales,
+            attn.in_proj_a.scales,
+            attn.in_proj_b.scales,
+            attn.in_proj_z.scales,
+        ], dim=1).contiguous()
+        
+        w_delta_proj_qzeros = torch.cat([
+            attn.in_proj_qkv.qzeros,
+            attn.in_proj_a.qzeros,
+            attn.in_proj_b.qzeros,
+            attn.in_proj_z.qzeros,
+        ], dim=1).contiguous()
+
+        attn.in_proj_qkv.qweight.data = w_delta_proj_qweight[:, :DELTA_SPLIT_QKV]
+        attn.in_proj_a.qweight.data = w_delta_proj_qweight[:, DELTA_SPLIT_QKV:DELTA_SPLIT_A]
+        attn.in_proj_b.qweight.data = w_delta_proj_qweight[:, DELTA_SPLIT_A:DELTA_SPLIT_B]
+        attn.in_proj_z.qweight.data = w_delta_proj_qweight[:, DELTA_SPLIT_B:]
+    else:
+        w_delta_proj = torch.cat([
+            attn.in_proj_qkv.weight,   # [10240, 5120]
+            attn.in_proj_a.weight,     # [48, 5120]
+            attn.in_proj_b.weight,     # [48, 5120]
+            attn.in_proj_z.weight,     # [6144, 5120]
+        ], dim=0).contiguous()  # [16480, 5120]
+        attn.in_proj_qkv.weight.data = w_delta_proj[:DELTA_SPLIT_QKV]
+        attn.in_proj_a.weight.data = w_delta_proj[DELTA_SPLIT_QKV:DELTA_SPLIT_A]
+        attn.in_proj_b.weight.data = w_delta_proj[DELTA_SPLIT_A:DELTA_SPLIT_B]
+        attn.in_proj_z.weight.data = w_delta_proj[DELTA_SPLIT_B:]
 
     # ===== PRE-COMPUTE CONSTANTS =====
     # These are model parameters that never change during inference
@@ -240,20 +277,43 @@ def _create_fused_deltanet_forward(
     conv_b = getattr(conv1d, 'bias', None)
 
     # Output norm and projection
-    norm_w = attn.norm.weight            # [128] (head_v_dim)
-    w_out = attn.out_proj.weight         # [5120, 6144]
-
     # ===== PRE-CONCATENATE MLP WEIGHTS + DEDUP =====
-    # gate_proj[17408,5120] + up_proj[17408,5120] = [34816,5120]
     mlp = layer.mlp
-    w_mlp_gate_up = torch.cat([
-        mlp.gate_proj.weight,   # [17408, 5120]
-        mlp.up_proj.weight,     # [17408, 5120]
-    ], dim=0).contiguous()  # [34816, 5120]
-    # Dedup: replace originals with views
-    mlp.gate_proj.weight.data = w_mlp_gate_up[:INTERMEDIATE_SIZE]
-    mlp.up_proj.weight.data = w_mlp_gate_up[INTERMEDIATE_SIZE:]
-    w_mlp_down = mlp.down_proj.weight  # [5120, 17408]
+    if is_quantized:
+        w_mlp_gate_up_qweight = torch.cat([
+            mlp.gate_proj.qweight,   # [K//8, 17408]
+            mlp.up_proj.qweight,     # [K//8, 17408]
+        ], dim=1).contiguous()
+        
+        w_mlp_gate_up_scales = torch.cat([
+            mlp.gate_proj.scales,
+            mlp.up_proj.scales,
+        ], dim=1).contiguous()
+        
+        w_mlp_gate_up_qzeros = torch.cat([
+            mlp.gate_proj.qzeros,
+            mlp.up_proj.qzeros,
+        ], dim=1).contiguous()
+        
+        mlp.gate_proj.qweight.data = w_mlp_gate_up_qweight[:, :INTERMEDIATE_SIZE]
+        mlp.up_proj.qweight.data = w_mlp_gate_up_qweight[:, INTERMEDIATE_SIZE:]
+        
+        w_mlp_down_qweight = mlp.down_proj.qweight
+        w_mlp_down_scales = mlp.down_proj.scales
+        w_mlp_down_qzeros = mlp.down_proj.qzeros
+        w_out_qweight = attn.out_proj.qweight
+        w_out_scales = attn.out_proj.scales
+        w_out_qzeros = attn.out_proj.qzeros
+    else:
+        w_mlp_gate_up = torch.cat([
+            mlp.gate_proj.weight,   # [17408, 5120]
+            mlp.up_proj.weight,     # [17408, 5120]
+        ], dim=0).contiguous()  # [34816, 5120]
+        # Dedup: replace originals with views
+        mlp.gate_proj.weight.data = w_mlp_gate_up[:INTERMEDIATE_SIZE]
+        mlp.up_proj.weight.data = w_mlp_gate_up[INTERMEDIATE_SIZE:]
+        w_mlp_down = mlp.down_proj.weight  # [5120, 17408]
+        w_out = attn.out_proj.weight         # [5120, 6144]
 
     def fused_forward(
         hidden_states: torch.Tensor,
@@ -297,7 +357,13 @@ def _create_fused_deltanet_forward(
 
         # ===== SINGLE GEMV for all DeltaNet projections =====
         # One cuBLAS call instead of 4: reads x_2d once, 16480 output elements
-        proj_all = F.linear(x_2d, w_delta_proj)  # [M, 16480]
+        if is_quantized:
+            proj_all = int4_linear_forward(
+                x_2d, w_delta_proj_qweight, w_delta_proj_scales, w_delta_proj_qzeros, group_size=group_size
+            )
+        else:
+            proj_all = F.linear(x_2d, w_delta_proj)  # [M, 16480]
+            
         qkv = proj_all[:, :DELTA_SPLIT_QKV]           # [M, 10240]
         alpha = proj_all[:, DELTA_SPLIT_QKV:DELTA_SPLIT_A]  # [M, 48]
         beta_raw = proj_all[:, DELTA_SPLIT_A:DELTA_SPLIT_B]  # [M, 48]
@@ -328,7 +394,12 @@ def _create_fused_deltanet_forward(
 
         # Output projection
         o_2d = attn_output.reshape(-1, VALUE_DIM)
-        attn_output = F.linear(o_2d, w_out).reshape(bsz, q_len, hidden_size)
+        if is_quantized:
+            attn_output = int4_linear_forward(
+                o_2d, w_out_qweight, w_out_scales, w_out_qzeros, group_size=group_size
+            ).reshape(bsz, q_len, hidden_size)
+        else:
+            attn_output = F.linear(o_2d, w_out).reshape(bsz, q_len, hidden_size)
 
         # ===== FUSED RESIDUAL + RMSNORM =====
         # Replaces: hidden = residual + attn_output; normed = rmsnorm(hidden)
@@ -346,15 +417,25 @@ def _create_fused_deltanet_forward(
 
         # ===== SINGLE GEMV for gate+up projections =====
         # One cuBLAS call instead of 2: reads x_2d once, 34816 output elements
-        gate_up = F.linear(x_2d, w_mlp_gate_up)  # [M, 34816]
+        if is_quantized:
+            gate_up = int4_linear_forward(
+                x_2d, w_mlp_gate_up_qweight, w_mlp_gate_up_scales, w_mlp_gate_up_qzeros, group_size=group_size
+            )
+        else:
+            gate_up = F.linear(x_2d, w_mlp_gate_up)  # [M, 34816]
         gate_out = gate_up[:, :INTERMEDIATE_SIZE]
         up_out = gate_up[:, INTERMEDIATE_SIZE:]
 
         mlp_mid = fused_silu_mul(gate_out, up_out)
 
-        down_out = F.linear(
-            mlp_mid.reshape(-1, intermediate_size), w_mlp_down,
-        ).reshape(bsz, q_len, hidden_size)
+        if is_quantized:
+            down_out = int4_linear_forward(
+                mlp_mid.reshape(-1, intermediate_size), w_mlp_down_qweight, w_mlp_down_scales, w_mlp_down_qzeros, group_size=group_size
+            ).reshape(bsz, q_len, hidden_size)
+        else:
+            down_out = F.linear(
+                mlp_mid.reshape(-1, intermediate_size), w_mlp_down,
+            ).reshape(bsz, q_len, hidden_size)
 
         # Inter-layer chaining: fuse residual-add + next layer's input norm
         if next_layer_norm_w is not None and q_len == 1:
@@ -395,32 +476,83 @@ def _create_fused_attention_forward(
     mlp = layer.mlp
 
     # ===== PRE-CONCATENATE ATTENTION QKV WEIGHTS + DEDUP =====
-    # q_proj[12288,5120] + k_proj[1024,5120] + v_proj[1024,5120] = [14336,5120]
-    w_attn_qkv = torch.cat([
-        self_attn.q_proj.weight,  # [12288, 5120]
-        self_attn.k_proj.weight,  # [1024, 5120]
-        self_attn.v_proj.weight,  # [1024, 5120]
-    ], dim=0).contiguous()  # [14336, 5120]
-    # Dedup: replace originals with views
-    self_attn.q_proj.weight.data = w_attn_qkv[:ATTN_SPLIT_Q]
-    self_attn.k_proj.weight.data = w_attn_qkv[ATTN_SPLIT_Q:ATTN_SPLIT_K]
-    self_attn.v_proj.weight.data = w_attn_qkv[ATTN_SPLIT_K:]
+    is_quantized = hasattr(self_attn.q_proj, 'qweight')
+    
+    if is_quantized:
+        w_attn_qkv_qweight = torch.cat([
+            self_attn.q_proj.qweight,  # [K//8, N1]
+            self_attn.k_proj.qweight,  # [K//8, N2]
+            self_attn.v_proj.qweight,  # [K//8, N3]
+        ], dim=1).contiguous()
+        
+        w_attn_qkv_scales = torch.cat([
+            self_attn.q_proj.scales,
+            self_attn.k_proj.scales,
+            self_attn.v_proj.scales,
+        ], dim=1).contiguous()
 
-    w_o = self_attn.o_proj.weight  # [5120, 6144]
+        w_attn_qkv_qzeros = torch.cat([
+            self_attn.q_proj.qzeros,
+            self_attn.k_proj.qzeros,
+            self_attn.v_proj.qzeros,
+        ], dim=1).contiguous()
+
+        self_attn.q_proj.qweight.data = w_attn_qkv_qweight[:, :ATTN_SPLIT_Q]
+        self_attn.k_proj.qweight.data = w_attn_qkv_qweight[:, ATTN_SPLIT_Q:ATTN_SPLIT_K]
+        self_attn.v_proj.qweight.data = w_attn_qkv_qweight[:, ATTN_SPLIT_K:]
+        
+        w_o_qweight = self_attn.o_proj.qweight
+        w_o_scales = self_attn.o_proj.scales
+        w_o_qzeros = self_attn.o_proj.qzeros
+    else:
+        w_attn_qkv = torch.cat([
+            self_attn.q_proj.weight,  # [12288, 5120]
+            self_attn.k_proj.weight,  # [1024, 5120]
+            self_attn.v_proj.weight,  # [1024, 5120]
+        ], dim=0).contiguous()  # [14336, 5120]
+        # Dedup: replace originals with views
+        self_attn.q_proj.weight.data = w_attn_qkv[:ATTN_SPLIT_Q]
+        self_attn.k_proj.weight.data = w_attn_qkv[ATTN_SPLIT_Q:ATTN_SPLIT_K]
+        self_attn.v_proj.weight.data = w_attn_qkv[ATTN_SPLIT_K:]
+    
+        w_o = self_attn.o_proj.weight  # [5120, 6144]
 
     # Pre-extract norm weights for fused QKnorm+RoPE
     q_norm_w = self_attn.q_norm.weight if hasattr(self_attn, 'q_norm') and self_attn.q_norm is not None else None
     k_norm_w = self_attn.k_norm.weight if hasattr(self_attn, 'k_norm') and self_attn.k_norm is not None else None
 
     # ===== PRE-CONCATENATE MLP WEIGHTS + DEDUP =====
-    w_mlp_gate_up = torch.cat([
-        mlp.gate_proj.weight,   # [17408, 5120]
-        mlp.up_proj.weight,     # [17408, 5120]
-    ], dim=0).contiguous()  # [34816, 5120]
-    # Dedup: replace originals with views
-    mlp.gate_proj.weight.data = w_mlp_gate_up[:INTERMEDIATE_SIZE]
-    mlp.up_proj.weight.data = w_mlp_gate_up[INTERMEDIATE_SIZE:]
-    w_mlp_down = mlp.down_proj.weight  # [5120, 17408]
+    if is_quantized:
+        w_mlp_gate_up_qweight = torch.cat([
+            mlp.gate_proj.qweight,   # [K//8, 17408]
+            mlp.up_proj.qweight,     # [K//8, 17408]
+        ], dim=1).contiguous()
+        
+        w_mlp_gate_up_scales = torch.cat([
+            mlp.gate_proj.scales,
+            mlp.up_proj.scales,
+        ], dim=1).contiguous()
+        
+        w_mlp_gate_up_qzeros = torch.cat([
+            mlp.gate_proj.qzeros,
+            mlp.up_proj.qzeros,
+        ], dim=1).contiguous()
+        
+        mlp.gate_proj.qweight.data = w_mlp_gate_up_qweight[:, :INTERMEDIATE_SIZE]
+        mlp.up_proj.qweight.data = w_mlp_gate_up_qweight[:, INTERMEDIATE_SIZE:]
+        
+        w_mlp_down_qweight = mlp.down_proj.qweight
+        w_mlp_down_scales = mlp.down_proj.scales
+        w_mlp_down_qzeros = mlp.down_proj.qzeros
+    else:
+        w_mlp_gate_up = torch.cat([
+            mlp.gate_proj.weight,   # [17408, 5120]
+            mlp.up_proj.weight,     # [17408, 5120]
+        ], dim=0).contiguous()  # [34816, 5120]
+        # Dedup: replace originals with views
+        mlp.gate_proj.weight.data = w_mlp_gate_up[:INTERMEDIATE_SIZE]
+        mlp.up_proj.weight.data = w_mlp_gate_up[INTERMEDIATE_SIZE:]
+        w_mlp_down = mlp.down_proj.weight  # [5120, 17408]
 
     def fused_forward(
         hidden_states: torch.Tensor,
@@ -449,7 +581,13 @@ def _create_fused_attention_forward(
         x_2d = x_normed.reshape(-1, hidden_size)
 
         # ===== SINGLE GEMV for Q+K+V =====
-        qkv_all = F.linear(x_2d, w_attn_qkv)  # [M, 14336]
+        if is_quantized:
+            qkv_all = int4_linear_forward(
+                x_2d, w_attn_qkv_qweight, w_attn_qkv_scales, w_attn_qkv_qzeros, group_size=group_size
+            )
+        else:
+            qkv_all = F.linear(x_2d, w_attn_qkv)  # [M, 14336]
+        
         q_full = qkv_all[:, :ATTN_SPLIT_Q]        # [M, 12288]
         k = qkv_all[:, ATTN_SPLIT_Q:ATTN_SPLIT_K]  # [M, 1024]
         v = qkv_all[:, ATTN_SPLIT_K:]               # [M, 1024]
@@ -525,7 +663,12 @@ def _create_fused_attention_forward(
 
         # Output projection
         o_2d = attn_output.reshape(-1, Q_OUT_DIM)
-        attn_output = F.linear(o_2d, w_o).reshape(bsz, q_len, hidden_size)
+        if is_quantized:
+            attn_output = int4_linear_forward(
+                o_2d, w_o_qweight, w_o_scales, w_o_qzeros, group_size=group_size
+            ).reshape(bsz, q_len, hidden_size)
+        else:
+            attn_output = F.linear(o_2d, w_o).reshape(bsz, q_len, hidden_size)
 
         # ===== FUSED RESIDUAL + RMSNORM =====
         hidden_states, x_normed = fused_residual_rmsnorm(
@@ -538,15 +681,25 @@ def _create_fused_attention_forward(
         x_2d = x_normed.reshape(-1, hidden_size)
 
         # ===== SINGLE GEMV for gate+up =====
-        gate_up = F.linear(x_2d, w_mlp_gate_up)  # [M, 34816]
+        if is_quantized:
+            gate_up = int4_linear_forward(
+                x_2d, w_mlp_gate_up_qweight, w_mlp_gate_up_scales, w_mlp_gate_up_qzeros, group_size=group_size
+            )
+        else:
+            gate_up = F.linear(x_2d, w_mlp_gate_up)  # [M, 34816]
         gate_out = gate_up[:, :INTERMEDIATE_SIZE]
         up_out = gate_up[:, INTERMEDIATE_SIZE:]
 
         mlp_mid = fused_silu_mul(gate_out, up_out)
 
-        down_out = F.linear(
-            mlp_mid.reshape(-1, intermediate_size), w_mlp_down,
-        ).reshape(bsz, q_len, hidden_size)
+        if is_quantized:
+            down_out = int4_linear_forward(
+                mlp_mid.reshape(-1, intermediate_size), w_mlp_down_qweight, w_mlp_down_scales, w_mlp_down_qzeros, group_size=group_size
+            ).reshape(bsz, q_len, hidden_size)
+        else:
+            down_out = F.linear(
+                mlp_mid.reshape(-1, intermediate_size), w_mlp_down,
+            ).reshape(bsz, q_len, hidden_size)
 
         # Inter-layer chaining: fuse residual-add + next layer's input norm
         if next_layer_norm_w is not None and q_len == 1:
